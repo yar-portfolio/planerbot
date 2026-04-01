@@ -13,34 +13,18 @@ async def init_db():
         """)
 
         await db.execute("""
-            CREATE TABLE IF NOT EXISTS visits (
+            CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
-                visit_date TEXT NOT NULL,
-                visit_time TEXT NOT NULL,
-                address TEXT NOT NULL,
-                postal_code TEXT,
-                note TEXT,
+                task_text TEXT NOT NULL,
+                task_date TEXT NOT NULL,
+                task_time TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'planned',
+                reminded_24h INTEGER NOT NULL DEFAULT 0,
+                reminded_3h INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (user_id) REFERENCES users(id)
             )
         """)
-
-        cursor = await db.execute("PRAGMA table_info(visits)")
-        columns = await cursor.fetchall()
-        column_names = [column[1] for column in columns]
-
-        if "status" not in column_names:
-            await db.execute("""
-                ALTER TABLE visits
-                ADD COLUMN status TEXT NOT NULL DEFAULT 'planned'
-            """)
-
-        await db.execute("""
-            UPDATE visits
-            SET status = 'planned'
-            WHERE status IS NULL OR status = ''
-        """)
-
         await db.commit()
 
 
@@ -63,63 +47,87 @@ async def get_user_db_id(telegram_user_id):
         return row[0] if row else None
 
 
-async def add_visit(telegram_user_id, visit_date, visit_time, address, postal_code, note):
+async def task_exists(telegram_user_id, task_text, task_date, task_time):
     await add_user(telegram_user_id)
     user_id = await get_user_db_id(telegram_user_id)
 
+    normalized_text = task_text.strip().lower()
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            SELECT id
+            FROM tasks
+            WHERE user_id = ?
+              AND LOWER(TRIM(task_text)) = ?
+              AND task_date = ?
+              AND task_time = ?
+            LIMIT 1
+        """, (user_id, normalized_text, task_date, task_time))
+        row = await cursor.fetchone()
+        return row is not None
+
+
+async def add_task(telegram_user_id, task_text, task_date, task_time):
+    await add_user(telegram_user_id)
+    user_id = await get_user_db_id(telegram_user_id)
+
+    if await task_exists(telegram_user_id, task_text, task_date, task_time):
+        return False
+
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            INSERT INTO visits (user_id, visit_date, visit_time, address, postal_code, note, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'planned')
-        """, (user_id, visit_date, visit_time, address, postal_code, note))
+            INSERT INTO tasks (user_id, task_text, task_date, task_time, status, reminded_24h, reminded_3h)
+            VALUES (?, ?, ?, ?, 'planned', 0, 0)
+        """, (user_id, task_text, task_date, task_time))
         await db.commit()
 
+    return True
 
-async def get_visits_by_date(telegram_user_id, visit_date, only_planned=False):
+
+async def get_tasks_by_date(telegram_user_id, task_date, only_planned=False):
     await add_user(telegram_user_id)
     user_id = await get_user_db_id(telegram_user_id)
 
     query = """
-        SELECT id, visit_time, address, postal_code, note, status
-        FROM visits
-        WHERE user_id = ? AND visit_date = ?
+        SELECT id, task_text, task_date, task_time, status, reminded_24h, reminded_3h
+        FROM tasks
+        WHERE user_id = ? AND task_date = ?
     """
-    params = [user_id, visit_date]
+    params = [user_id, task_date]
 
     if only_planned:
         query += " AND status = 'planned'"
 
-    query += " ORDER BY visit_time"
+    query += " ORDER BY task_time"
 
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(query, params)
-        rows = await cursor.fetchall()
-        return rows
+        return await cursor.fetchall()
 
 
-async def delete_visit(telegram_user_id, visit_id):
+async def delete_task(telegram_user_id, task_id):
     await add_user(telegram_user_id)
     user_id = await get_user_db_id(telegram_user_id)
 
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute("""
-            DELETE FROM visits
+            DELETE FROM tasks
             WHERE id = ? AND user_id = ?
-        """, (visit_id, user_id))
+        """, (task_id, user_id))
         await db.commit()
         return cursor.rowcount
 
 
-async def complete_visit(telegram_user_id, visit_id):
+async def complete_task(telegram_user_id, task_id):
     await add_user(telegram_user_id)
     user_id = await get_user_db_id(telegram_user_id)
 
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute("""
-            UPDATE visits
+            UPDATE tasks
             SET status = 'done'
             WHERE id = ? AND user_id = ?
-        """, (visit_id, user_id))
+        """, (task_id, user_id))
         await db.commit()
         return cursor.rowcount
 
@@ -131,3 +139,42 @@ async def get_all_users():
         """)
         rows = await cursor.fetchall()
         return [row[0] for row in rows]
+
+
+async def get_due_reminders(now_date, now_time):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            SELECT
+                tasks.id,
+                users.telegram_user_id,
+                tasks.task_text,
+                tasks.task_date,
+                tasks.task_time,
+                tasks.reminded_24h,
+                tasks.reminded_3h
+            FROM tasks
+            JOIN users ON tasks.user_id = users.id
+            WHERE tasks.status = 'planned'
+        """)
+        rows = await cursor.fetchall()
+        return rows
+
+
+async def mark_reminded_24h(task_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            UPDATE tasks
+            SET reminded_24h = 1
+            WHERE id = ?
+        """, (task_id,))
+        await db.commit()
+
+
+async def mark_reminded_3h(task_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            UPDATE tasks
+            SET reminded_3h = 1
+            WHERE id = ?
+        """, (task_id,))
+        await db.commit()
